@@ -27,3 +27,5 @@ of transparent), `?speed=1.5` (animation speed).
 - Layer colors/thickness: the `SLABS` array in each file.
 - Gold anomaly positions: the `ANOMALIES` array.
 - HUD/callout copy: the markup at the top of each file.
+
+<!-- deploy retrigger -->
