@@ -1,0 +1,766 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subsurface Intelligence — Digital Twin</title>
+<style>
+  :root{
+    --bg0:#060a0f; --bg1:#0a1119;
+    --ink:rgba(190,214,224,.82);
+    --ink-dim:rgba(150,178,190,.45);
+    --cyan:#53d7e8; --gold:#f6c453;
+    --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  html,body{margin:0;height:100%}
+  body{
+    background:radial-gradient(120% 90% at 50% 38%, var(--bg1) 0%, var(--bg0) 62%, #04070b 100%);
+    overflow:hidden; font-family:var(--mono);
+    -webkit-user-select:none; user-select:none;
+  }
+  body.transparent{background:transparent}
+  #stage{position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:grab}
+  #stage.dragging{cursor:grabbing}
+  #overlay{position:fixed; inset:0; pointer-events:none}
+  #leaders{position:absolute; inset:0; width:100%; height:100%}
+
+  .hud{position:absolute; font-size:10px; letter-spacing:.14em; line-height:1.7;
+       text-transform:uppercase; color:var(--ink)}
+  .hud .dim{color:var(--ink-dim)}
+  .hud .gold{color:var(--gold)}
+  .hud .cyan{color:var(--cyan)}
+  #hud-tl{top:18px; left:20px}
+  #hud-tl .title{font-size:11px; color:#e8f2f5}
+  #hud-bl{bottom:16px; left:20px; font-variant-numeric:tabular-nums}
+  #hud-br{bottom:16px; right:20px; text-align:right; transition:opacity 1.2s ease}
+
+  .callout{position:absolute; font-size:10px; letter-spacing:.13em; text-transform:uppercase;
+           color:var(--ink); white-space:nowrap; transform:translate(0,-50%);
+           text-shadow:0 1px 4px rgba(0,0,0,.8)}
+  .callout .idx{color:var(--ink-dim); margin-right:.6em}
+  .callout.au{color:var(--gold)}
+  .callout.au .idx{color:rgba(246,196,83,.5)}
+
+  .tcard{position:absolute; min-width:150px; padding:7px 9px 8px; font-size:9px;
+         letter-spacing:.1em; text-transform:uppercase; color:#eef6f9;
+         background:rgba(226,240,246,.07); border:1px solid rgba(235,246,250,.55);
+         box-shadow:0 0 18px rgba(80,200,230,.12); backdrop-filter:blur(2px);
+         transform:translate(-8px,-100%); white-space:nowrap}
+  .tcard .tc-head{display:flex; justify-content:space-between; gap:12px;
+         font-size:10px; color:#fff; margin-bottom:5px}
+  .tcard .tc-head span{color:rgba(246,196,83,.9)}
+  .tcard .tc-val{display:flex; align-items:center; gap:8px; margin-bottom:4px}
+  .tcard .tc-val b{font-size:13px; color:#ffd76a; font-weight:600;
+         font-variant-numeric:tabular-nums}
+  .tcard .meter{flex:1; min-width:60px; height:4px; background:rgba(255,255,255,.14)}
+  .tcard .meter i{display:block; height:100%; background:linear-gradient(90deg,#53d7e8,#f6c453)}
+  .tcard .tc-sub{color:rgba(200,220,228,.55)}
+
+  @media (max-width:560px){
+    #hud-tl,#hud-bl{left:14px} #hud-br{right:14px}
+    .callout{font-size:9px}
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<div id="overlay">
+  <svg id="leaders" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div class="hud" id="hud-tl">
+    <div class="title">DIGITAL TWIN <span class="dim">//</span> BLOCK 07</div>
+    <div class="dim">TERRAIN DIGITIZATION &nbsp;·&nbsp; AI GOLD TARGETING</div>
+  </div>
+  <div class="hud" id="hud-bl">
+    <div><span class="dim">AZ</span> <span id="v-az">000.0°</span>&nbsp;&nbsp;<span class="dim">DIP</span> <span id="v-dip">28.0°</span></div>
+    <div><span class="dim">SCAN</span> <span class="cyan" id="v-scan">00.0%</span>&nbsp;&nbsp;<span class="dim">AU CONF</span> <span class="gold" id="v-conf">0.942</span></div>
+  </div>
+  <div class="hud" id="hud-br"><span class="dim">DRAG TO ROTATE</span></div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ---------- options (usable as ?hud=1&labels=1&transparent=0&speed=1.5) ---------- */
+const Q = new URLSearchParams(location.search);
+const OPT = {
+  hud:        Q.get('hud') === '1',          // hidden by default; add ?hud=1 to show readouts
+  labels:     Q.get('labels') === '1',       // hidden by default; add ?labels=1 to show callouts/cards
+  transparent:Q.get('transparent') !== '0',  // transparent by default; add ?transparent=0 for built-in dark bg
+  speed:      Math.max(0, parseFloat(Q.get('speed') || '1')) || 1,
+};
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (OPT.transparent) document.body.classList.add('transparent');
+if (!OPT.hud) document.querySelectorAll('.hud').forEach(el => el.style.display = 'none');
+
+/* ---------- tiny math ---------- */
+const M4 = {
+  mul(a,b){ const o=new Float32Array(16);
+    for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}
+    return o; },
+  persp(fov,asp,n,f){ const t=1/Math.tan(fov/2), o=new Float32Array(16);
+    o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f); return o; },
+  lookAt(e,c,u){ let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];
+    let l=Math.hypot(zx,zy,zz); zx/=l;zy/=l;zz/=l;
+    let xx=u[1]*zz-u[2]*zy, xy=u[2]*zx-u[0]*zz, xz=u[0]*zy-u[1]*zx;
+    l=Math.hypot(xx,xy,xz); xx/=l;xy/=l;xz/=l;
+    const yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+    return new Float32Array([xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+      -(xx*e[0]+xy*e[1]+xz*e[2]), -(yx*e[0]+yy*e[1]+yz*e[2]), -(zx*e[0]+zy*e[1]+zz*e[2]), 1]);
+  },
+  xform(m,p){ const w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];
+    return [(m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12])/w,
+            (m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13])/w,
+            (m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14])/w, w]; }
+};
+
+/* ---------- CPU noise (terrain heightfields) ---------- */
+function h2(x,y,s){ const v=Math.sin(x*127.1+y*311.7+s*74.7)*43758.5453; return v-Math.floor(v); }
+function vnoise(x,y,s){
+  const ix=Math.floor(x), iy=Math.floor(y), fx=x-ix, fy=y-iy;
+  const u=fx*fx*(3-2*fx), v=fy*fy*(3-2*fy);
+  const a=h2(ix,iy,s), b=h2(ix+1,iy,s), c=h2(ix,iy+1,s), d=h2(ix+1,iy+1,s);
+  return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;
+}
+function fbm(x,y,s){ let r=0,a=.5,f=1;
+  for(let i=0;i<5;i++){ r+=a*vnoise(x*f,y*f,s+i*7.31); f*=2.02; a*=.5; } return r; }
+function ridge(x,y,s){ return 1-Math.abs(2*fbm(x,y,s)-1); }
+
+/* ---------- scene definition ---------- */
+// Exploded stack of four strata slabs; y in model units, block spans x,z ∈ [-1,1]
+const SLABS = [
+  { topY: .60, botY: .28, amp:.150, freq:1.35, seed: 3.1, ridged:.45, grid:1, gold:0,   heat:1, tint:[.30,.75,.85],
+    topA:[.318,.243,.157], topB:[.545,.435,.290], wallA:[.290,.212,.137], wallB:[.427,.325,.204] },
+  { topY: .16, botY:-.02, amp:.045, freq:1.35, seed: 3.1, ridged:.25, grid:0, gold:.06, heat:0, tint:[.22,.58,.70],
+    topA:[.376,.267,.157], topB:[.478,.357,.216], wallA:[.310,.216,.129], wallB:[.463,.353,.220] },
+  { topY:-.14, botY:-.34, amp:.040, freq:1.60, seed: 9.7, ridged:.15, grid:0, gold:1,   heat:0, tint:[.80,.62,.30],
+    topA:[.243,.204,.169], topB:[.357,.310,.251], wallA:[.216,.184,.153], wallB:[.337,.290,.235] },
+  { topY:-.46, botY:-.68, amp:.028, freq:1.90, seed:17.3, ridged:.10, grid:0, gold:.02, heat:0, tint:[.25,.48,.72],
+    topA:[.153,.169,.196], topB:[.243,.263,.298], wallA:[.129,.145,.173], wallB:[.208,.229,.263] }
+];
+const CALLOUTS = [
+  { slab:0, cls:'',   idx:'01', text:'SURFACE · REGOLITH' },
+  { slab:1, cls:'',   idx:'02', text:'SAPROLITE' },
+  { slab:2, cls:'au', idx:'03', text:'MINERALIZED ZONE · AU' },
+  { slab:3, cls:'',   idx:'04', text:'FRESH BEDROCK' },
+];
+// AI-detected gold anomalies (x, z, strength) — live in the mineralized slab
+const ANOMALIES = [
+  { x:-.38, z: .30, s:1.00 },
+  { x: .44, z:-.18, s: .80 },
+  { x: .05, z: .52, s: .60 },
+];
+const GOLD_Y = (SLABS[2].topY + SLABS[2].botY) / 2;
+const ANOM_FLAT = new Float32Array(ANOMALIES.flatMap(a => [a.x, a.z, a.s]));
+const BEAM_TOP = .92, BEAM_BOT = -.80;
+
+function slabHeight(sl, x, z){
+  const b = fbm(x*sl.freq + sl.seed, z*sl.freq + sl.seed*1.7, sl.seed);
+  const r = ridge(x*sl.freq*1.7 + sl.seed, z*sl.freq*1.7, sl.seed+4.2);
+  const h = (1-sl.ridged)*b + sl.ridged*r;         // ~[0,1]
+  return sl.topY + (h-.5)*2*sl.amp;
+}
+
+/* ---------- GL setup ---------- */
+const canvas = document.getElementById('stage');
+const gl = canvas.getContext('webgl', {
+  antialias:true, alpha:OPT.transparent, premultipliedAlpha:true,
+  powerPreference:'high-performance'
+});
+if (!gl){ document.body.innerHTML = '<p style="color:#9ab;font:12px monospace;padding:2em">WebGL unavailable.</p>'; return; }
+gl.getExtension('OES_standard_derivatives');
+
+function compile(vs, fs){
+  const mk=(t,s)=>{ const o=gl.createShader(t); gl.shaderSource(o,s); gl.compileShader(o);
+    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+  const p=gl.createProgram();
+  gl.attachShader(p,mk(gl.VERTEX_SHADER,vs)); gl.attachShader(p,mk(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const U = (p,n)=>gl.getUniformLocation(p,n);
+
+/* ---------- terrain program ---------- */
+const terraVS = `
+attribute vec3 aPos; attribute vec3 aNrm;
+uniform mat4 uMVP;
+varying vec3 vPos, vNrm;
+void main(){ vPos=aPos; vNrm=aNrm; gl_Position=uMVP*vec4(aPos,1.0); }`;
+
+const terraFS = `
+#extension GL_OES_standard_derivatives : enable
+precision highp float;
+varying vec3 vPos, vNrm;
+uniform vec3 uCam, uTopA, uTopB, uWallA, uWallB, uTint;
+uniform vec3 uAnom[3];
+uniform float uTopY, uBotY, uAmp, uGold, uGrid, uHeat, uTime, uScanX;
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+float noise(vec2 p){
+  vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),
+             mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);
+}
+float fbm(vec2 p){ float r=0.0,a=0.5;
+  for(int i=0;i<4;i++){ r+=a*noise(p); p*=2.03; a*=0.5; } return r; }
+
+void main(){
+  vec3 N = normalize(vNrm);
+  vec3 V = normalize(uCam - vPos);
+  float topness = smoothstep(0.45, 0.8, N.y);
+
+  /* ---- realistic material ---- */
+  float hT = clamp((vPos.y-(uTopY-uAmp))/(2.0*uAmp+1e-4), 0.0, 1.0);
+  vec3 topCol = mix(uTopA, uTopB, hT);
+  topCol *= 0.82 + 0.36*fbm(vPos.xz*7.0);
+  vec2 wp = vec2(vPos.x + vPos.z*0.72, vPos.y);
+  float warp = fbm(wp*2.6)*1.6;
+  float strata = fbm(vec2(wp.x*2.0, vPos.y*26.0 + warp));
+  float band = 0.5 + 0.5*sin(vPos.y*72.0 + warp*2.2 + wp.x*1.5);
+  vec3 wallCol = mix(uWallA, uWallB, strata*0.7 + band*0.3);
+  wallCol *= 0.76 + 0.30*fbm(wp*9.0);
+  float depth01 = clamp((uTopY - vPos.y)/(uTopY - uBotY + 1e-4), 0.0, 1.0);
+  wallCol *= 1.0 - depth01*0.22;
+  vec3 albedo = mix(wallCol, topCol, topness);
+
+  float vn = fbm(vec2(wp.x*5.5, vPos.y*16.0) + fbm(wp*7.0)*0.8);
+  float vein = smoothstep(0.035, 0.0, abs(vn-0.5));
+  float speck = step(0.986, hash(floor((vPos.xz+vPos.yy)*140.0)));
+  float goldA = uGold * (vein*0.85 + speck*0.7) * (1.0-topness*0.4);
+  vec3 goldC = vec3(1.0, 0.76, 0.30);
+
+  vec3 L = normalize(vec3(0.55, 0.85, 0.38));
+  float dif = max(dot(N,L), 0.0);
+  vec3 colR = albedo * (0.34 + dif*0.90*vec3(1.05,1.0,0.92));
+  colR += albedo * max(dot(N, normalize(vec3(-0.6,0.1,-0.55))),0.0) * vec3(0.10,0.17,0.22);
+  float fr = pow(1.0-max(dot(N,V),0.0), 3.0);
+  colR += fr * vec3(0.13,0.42,0.52) * 0.14;
+  colR += goldC * goldA * (0.85 + 0.35*sin(uTime*2.2 + vPos.y*14.0));
+  colR = pow(colR, vec3(0.92));
+
+  /* ---- digital hologram material ---- */
+  float lum = dot(albedo, vec3(0.333));
+  vec3 colD = vec3(0.012,0.026,0.040) + uTint*lum*0.22;
+  colD += uTint * fbm(vec2(wp.x*2.2, vPos.y*18.0)) * 0.04;
+  #ifdef GL_OES_standard_derivatives
+    float cw = fwidth(vPos.y)*1.5;
+  #else
+    float cw = 0.004;
+  #endif
+  float cdst = abs(fract(vPos.y*22.0+0.5)-0.5)/22.0;
+  colD += uTint * (1.0-smoothstep(0.0,cw,cdst)) * (1.0-topness) * 0.22;
+  #ifdef GL_OES_standard_derivatives
+    vec2 gp1=vPos.xz*3.0, gp2=vPos.xz*12.0;
+    vec2 g1=abs(fract(gp1)-0.5), g2=abs(fract(gp2)-0.5);
+    vec2 f1=fwidth(gp1)*1.3, f2=fwidth(gp2)*1.3;
+    float l1=1.0-smoothstep(0.0,1.0,min(g1.x/f1.x,g1.y/f1.y));
+    float l2=1.0-smoothstep(0.0,1.0,min(g2.x/f2.x,g2.y/f2.y));
+  #else
+    vec2 g1=abs(fract(vPos.xz*3.0)-0.5), g2=abs(fract(vPos.xz*12.0)-0.5);
+    float l1=smoothstep(0.03,0.0,min(g1.x,g1.y)), l2=smoothstep(0.04,0.0,min(g2.x,g2.y));
+  #endif
+  colD += uTint * topness * max(uGrid,0.25) * (l1*0.45 + l2*0.12);
+  float heat = 0.0;
+  for(int i=0;i<3;i++){ vec2 d = vPos.xz - uAnom[i].xy; heat += uAnom[i].z*exp(-dot(d,d)*9.0); }
+  heat *= 0.75 + 0.5*fbm(vPos.xz*5.0);
+  heat = clamp(heat, 0.0, 1.2);
+  vec3 heatC = mix(vec3(0.06,0.45,0.60), vec3(1.0,0.78,0.30), smoothstep(0.25,0.75,heat));
+  colD += heatC * heat * topness * uHeat * 0.9;
+  colD += goldC * goldA * 1.2 * (0.8+0.3*sin(uTime*2.0+vPos.y*12.0));
+  colD += uTint * fr * 0.75;
+  colD *= 0.80 + 0.30*dif;
+
+  /* ---- digitizing transition at the scan front ---- */
+  float en = (fbm(vPos.xz*6.0 + vPos.y*3.0)-0.5)*0.24;
+  float sd = vPos.x - uScanX + en;          // signed distance to dissolve edge
+  float dig = 1.0 - smoothstep(-0.03, 0.03, sd);
+  vec3 col = mix(colR, colD, dig);
+  float bd = exp(-sd*sd*900.0);
+  float sp = step(0.90, hash(floor(vPos.xz*90.0) + floor(vPos.y*90.0) + floor(uTime*8.0)*0.13));
+  col += vec3(0.45,0.95,1.05) * bd * (0.30 + 0.85*sp);
+  col += goldC * goldA * bd * 1.2;
+
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const terraPrg = compile(terraVS, terraFS);
+const terraU = {};
+['uMVP','uCam','uTopA','uTopB','uWallA','uWallB','uTint','uTopY','uBotY','uAmp','uGold','uGrid','uHeat','uTime','uScanX']
+  .forEach(n => terraU[n] = U(terraPrg,n));
+terraU.uAnom = U(terraPrg,'uAnom[0]') || U(terraPrg,'uAnom');
+
+/* ---------- slab geometry ---------- */
+const GRID = 96;
+function buildSlab(sl){
+  const N = GRID, V = [], I = [];
+  const H = new Float32Array((N+1)*(N+1));
+  for(let iz=0; iz<=N; iz++) for(let ix=0; ix<=N; ix++)
+    H[iz*(N+1)+ix] = slabHeight(sl, -1+2*ix/N, -1+2*iz/N);
+  const at=(ix,iz)=>H[Math.min(Math.max(iz,0),N)*(N+1)+Math.min(Math.max(ix,0),N)];
+  const step = 2/N;
+  // top heightfield
+  for(let iz=0; iz<=N; iz++) for(let ix=0; ix<=N; ix++){
+    const x=-1+ix*step, z=-1+iz*step, y=at(ix,iz);
+    const dx=(at(ix+1,iz)-at(ix-1,iz))/(2*step), dz=(at(ix,iz+1)-at(ix,iz-1))/(2*step);
+    const il=1/Math.hypot(dx,1,dz);
+    V.push(x,y,z, -dx*il, il, -dz*il);
+  }
+  for(let iz=0; iz<N; iz++) for(let ix=0; ix<N; ix++){
+    const a=iz*(N+1)+ix, b=a+1, c=a+N+1, d=c+1;
+    I.push(a,c,b, b,c,d);
+  }
+  // four cut walls
+  const sides=[ {n:[0,0,-1], p:t=>[-1+2*t/N,-1]}, {n:[1,0,0], p:t=>[1,-1+2*t/N]},
+                {n:[0,0,1],  p:t=>[1-2*t/N,1]},   {n:[0,0,-0], p:t=>[-1,1-2*t/N]} ];
+  sides[3].n=[-1,0,0];
+  for(const s of sides){
+    const base=V.length/6;
+    for(let t=0;t<=N;t++){
+      const [x,z]=s.p(t);
+      const ix=Math.round((x+1)/2*N), iz=Math.round((z+1)/2*N);
+      const y=at(ix,iz);
+      V.push(x,y,z, s.n[0],s.n[1],s.n[2]);
+      V.push(x,sl.botY,z, s.n[0],s.n[1],s.n[2]);
+    }
+    for(let t=0;t<N;t++){
+      const a=base+t*2;
+      I.push(a,a+1,a+2, a+2,a+1,a+3);
+    }
+  }
+  // bottom cap
+  const b0=V.length/6;
+  V.push(-1,sl.botY,-1, 0,-1,0,  1,sl.botY,-1, 0,-1,0,
+         -1,sl.botY, 1, 0,-1,0,  1,sl.botY, 1, 0,-1,0);
+  I.push(b0,b0+1,b0+2, b0+2,b0+1,b0+3);
+
+  const vb=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(V),gl.STATIC_DRAW);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I),gl.STATIC_DRAW);
+  return { vb, ib, count:I.length, topVerts:(N+1)*(N+1) };
+}
+const slabMeshes = SLABS.map(buildSlab);
+
+/* ---------- fx program (world-space additive quads: beams, rings, scan plane, floor glow) ---------- */
+const fxVS = `
+attribute vec3 aPos; attribute vec4 aData; attribute float aExtra; // u,v,type,phase; extra = target x
+uniform mat4 uMVP; uniform float uScanX;
+varying vec4 vData; varying float vExtra;
+void main(){
+  vData=aData; vExtra=aExtra;
+  vec3 p=aPos;
+  if(aData.z>2.5) p.x += uScanX;   // scan plane follows the sweep
+  gl_Position=uMVP*vec4(p,1.0);
+}`;
+
+const fxFS = `
+precision highp float;
+varying vec4 vData; varying float vExtra;
+uniform float uTime, uScanX, uPlaneA;
+void main(){
+  float u=vData.x, v=vData.y, type=vData.z, ph=vData.w;
+  float det = smoothstep(vExtra, vExtra+0.10, uScanX);      // 1 once the front has passed this target
+  float flash = exp(-pow((uScanX-vExtra-0.06)*7.0, 2.0));   // burst right at detection
+  vec3 col=vec3(0.0);
+  if(type<0.5){                       // detection beam
+    float core = pow(max(0.0,1.0-abs(u*2.0-1.0)), 2.6);
+    float dash = 0.55 + 0.45*sin((v*26.0 - uTime*2.6 + ph)*3.14159);
+    float fade = smoothstep(0.0,0.15,v)*smoothstep(1.0,0.75,v);
+    col = vec3(0.22,0.75,0.90) * core * dash * fade * 0.6;
+    float node = exp(-pow((v-ph)*9.0,2.0));
+    col += vec3(1.0,0.78,0.34) * core * node * 0.9;
+    col *= det * (1.0 + 1.6*flash);
+  } else if(type<1.5){                // expanding surface ring
+    vec2 q=vec2(u,v)*2.0-1.0; float r=length(q);
+    float rr = fract(uTime*0.42 + ph);
+    float ring = smoothstep(0.10,0.0,abs(r-rr*0.92)) * (1.0-rr) * step(r,1.0);
+    col = (vec3(0.30,0.85,0.95)*0.8 + vec3(1.0,0.8,0.4)*0.25) * ring * det;
+  } else if(type<2.5){                // projector glow under the stack
+    vec2 q=vec2(u,v)*2.0-1.0; float r=length(q);
+    col = vec3(0.10,0.34,0.44) * exp(-r*3.2) * 0.55;
+  } else {                            // travelling scan plane
+    float frame = max(smoothstep(0.035,0.0,min(u,1.0-u)), smoothstep(0.035,0.0,min(v,1.0-v)));
+    float lines = 0.5+0.5*sin(v*140.0 - uTime*7.0);
+    float cols  = 0.5+0.5*sin(u*90.0);
+    col = vec3(0.25,0.80,0.95) * (0.028 + 0.038*lines*cols + frame*0.22) * uPlaneA;
+  }
+  gl_FragColor = vec4(col, clamp(max(max(col.r,col.g),col.b), 0.0, 1.0));
+}`;
+const fxPrg = compile(fxVS, fxFS);
+const fxU = { uMVP:U(fxPrg,'uMVP'), uTime:U(fxPrg,'uTime'), uScanX:U(fxPrg,'uScanX'), uPlaneA:U(fxPrg,'uPlaneA') };
+
+function buildFx(){
+  const V=[], I=[]; let n=0;
+  const quad=(p1,p2,p3,p4,type,ph,ex)=>{ // corners with uv 00,10,11,01
+    V.push(...p1,0,0,type,ph,ex, ...p2,1,0,type,ph,ex, ...p3,1,1,type,ph,ex, ...p4,0,1,type,ph,ex);
+    I.push(n,n+1,n+2, n,n+2,n+3); n+=4;
+  };
+  const W=.05;
+  for(const a of ANOMALIES){
+    const nodeV=(BEAM_TOP-GOLD_Y)/(BEAM_TOP-BEAM_BOT); // v where beam crosses the gold layer
+    quad([a.x-W,BEAM_TOP,a.z],[a.x+W,BEAM_TOP,a.z],[a.x+W,BEAM_BOT,a.z],[a.x-W,BEAM_BOT,a.z],0,nodeV,a.x);
+    quad([a.x,BEAM_TOP,a.z-W],[a.x,BEAM_TOP,a.z+W],[a.x,BEAM_BOT,a.z+W],[a.x,BEAM_BOT,a.z-W],0,nodeV,a.x);
+    const y=slabHeight(SLABS[0],a.x,a.z)+.012, R=.26*a.s+.1;
+    quad([a.x-R,y,a.z-R],[a.x+R,y,a.z-R],[a.x+R,y,a.z+R],[a.x-R,y,a.z+R],1,a.x*3.7+a.z*2.1,a.x);
+  }
+  quad([-1.9,BEAM_BOT-.05,-1.9],[1.9,BEAM_BOT-.05,-1.9],[1.9,BEAM_BOT-.05,1.9],[-1.9,BEAM_BOT-.05,1.9],2,0,-2);
+  quad([0,BEAM_TOP+.04,-1.07],[0,BEAM_TOP+.04,1.07],[0,BEAM_BOT,1.07],[0,BEAM_BOT,-1.07],3,0,-2);
+  const vb=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(V),gl.STATIC_DRAW);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I),gl.STATIC_DRAW);
+  return { vb, ib, count:I.length };
+}
+const fxMesh = buildFx();
+
+/* ---------- billboard program (gold anomaly glows + dust motes) ---------- */
+const bbVS = `
+attribute vec3 aCenter; attribute vec2 aCorner; attribute vec3 aData; // size, phase, type
+uniform mat4 uMV, uP; uniform float uTime;
+varying vec3 vData; varying vec2 vUV; varying float vCx;
+void main(){
+  vData=aData; vUV=aCorner; vCx=aCenter.x;
+  vec3 c=aCenter;
+  if(aData.z>0.5){ // dust drifts
+    c.y += sin(uTime*0.25 + aData.y*6.28)*0.10;
+    c.x += sin(uTime*0.18 + aData.y*9.42)*0.07;
+  }
+  vec4 vp = uMV*vec4(c,1.0);
+  float s = aData.x * (aData.z>0.5 ? 1.0 : (1.0+0.12*sin(uTime*2.0+aData.y*6.28)));
+  vp.xy += aCorner*s;
+  gl_Position = uP*vp;
+}`;
+const bbFS = `
+precision highp float;
+varying vec3 vData; varying vec2 vUV; varying float vCx;
+uniform float uTime, uScanX;
+void main(){
+  float r=length(vUV);
+  vec3 col;
+  if(vData.z>0.5){
+    col = vec3(0.45,0.65,0.70)*exp(-r*4.5)*0.28;
+  } else {
+    float det = smoothstep(vCx, vCx+0.10, uScanX);
+    float flash = exp(-pow((uScanX-vCx-0.06)*7.0, 2.0));
+    float pulse = 0.8+0.25*sin(uTime*2.0+vData.y*6.28);
+    col = (vec3(1.0,0.78,0.32)*exp(-r*3.4)*1.1 + vec3(1.0,0.95,0.75)*exp(-r*9.0)*0.9)
+        * pulse * det * (1.0+1.8*flash);
+  }
+  gl_FragColor = vec4(col, clamp(max(max(col.r,col.g),col.b), 0.0, 1.0));
+}`;
+const bbPrg = compile(bbVS, bbFS);
+const bbU = { uMV:U(bbPrg,'uMV'), uP:U(bbPrg,'uP'), uTime:U(bbPrg,'uTime'), uScanX:U(bbPrg,'uScanX') };
+
+function buildBillboards(){
+  const V=[], I=[]; let n=0;
+  const corners=[[-1,-1],[1,-1],[1,1],[-1,1]];
+  const add=(cx,cy,cz,size,phase,type)=>{
+    for(const c of corners) V.push(cx,cy,cz, c[0],c[1], size,phase,type);
+    I.push(n,n+1,n+2, n,n+2,n+3); n+=4;
+  };
+  for(const a of ANOMALIES) add(a.x, GOLD_Y, a.z, .16*a.s+.07, h2(a.x,a.z,1), 0);
+  for(let i=0;i<130;i++){
+    const ang=h2(i,3,7)*6.283, rad=1.35+h2(i,5,2)*1.3;
+    add(Math.cos(ang)*rad, -.7+h2(i,9,4)*1.9, Math.sin(ang)*rad, .008+h2(i,2,8)*.02, h2(i,4,6), 1);
+  }
+  const vb=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(V),gl.STATIC_DRAW);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I),gl.STATIC_DRAW);
+  return { vb, ib, count:I.length, dustStart:ANOMALIES.length*6 };
+}
+const bbMesh = buildBillboards();
+
+/* ---------- vertex point-cloud (digitized surface, behind the scan front) ---------- */
+const ptVS = `
+attribute vec3 aPos; attribute vec3 aNrm;
+uniform mat4 uMVP; uniform float uDpr, uScanX;
+varying float vA;
+void main(){
+  gl_Position = uMVP*vec4(aPos,1.0);
+  float up = step(0.6, aNrm.y);
+  float behind = 1.0 - smoothstep(-0.02, 0.08, aPos.x - uScanX);
+  vA = up*behind*(0.28 + 0.60*smoothstep(0.22,0.0,abs(aPos.x-uScanX)));
+  gl_PointSize = up*2.4*uDpr;
+}`;
+const ptFS = `
+precision mediump float;
+varying float vA;
+void main(){
+  vec2 q=gl_PointCoord*2.0-1.0;
+  if(dot(q,q)>1.0) discard;
+  vec3 pc = vec3(0.30,0.72,0.82)*vA;
+  gl_FragColor = vec4(pc, clamp(max(max(pc.r,pc.g),pc.b), 0.0, 1.0));
+}`;
+const ptPrg = compile(ptVS, ptFS);
+const ptU = { uMVP:U(ptPrg,'uMVP'), uDpr:U(ptPrg,'uDpr'), uScanX:U(ptPrg,'uScanX') };
+
+/* ---------- camera & interaction ---------- */
+let yaw = -.65, pitch = .48, vyaw = 0, vpitch = 0;
+let dragging = false, lastX = 0, lastY = 0, lastInteract = -10;
+const RADIUS = 3.55, FOV = 33*Math.PI/180, TARGET = [0,-.04,0];
+const AUTO_SPEED = REDUCED ? 0 : .12*OPT.speed;
+
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('dragging');
+  hintSeen();
+});
+canvas.addEventListener('pointermove', e => {
+  if(!dragging) return;
+  const dx = e.clientX-lastX, dy = e.clientY-lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yaw += dx*.006; pitch += dy*.005;
+  pitch = Math.min(1.25, Math.max(.05, pitch));
+  vyaw = dx*.006; vpitch = dy*.005;
+  lastInteract = tNow;
+});
+const endDrag = () => { dragging = false; canvas.classList.remove('dragging'); };
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+let hintDone = false;
+function hintSeen(){
+  if(hintDone) return; hintDone = true;
+  const el = document.getElementById('hud-br');
+  if(el) el.style.opacity = '0';
+}
+
+/* ---------- callout DOM ---------- */
+const leadersSvg = document.getElementById('leaders');
+const calloutEls = [];
+if (OPT.labels){
+  const NS='http://www.w3.org/2000/svg';
+  for(const c of CALLOUTS){
+    const div=document.createElement('div');
+    div.className='callout '+c.cls;
+    div.innerHTML=`<span class="idx">${c.idx}</span>${c.text}`;
+    document.getElementById('overlay').appendChild(div);
+    const line=document.createElementNS(NS,'line');
+    line.setAttribute('stroke', c.cls==='au' ? 'rgba(246,196,83,.4)' : 'rgba(120,180,195,.35)');
+    line.setAttribute('stroke-width','1');
+    const dot=document.createElementNS(NS,'circle');
+    dot.setAttribute('r','2');
+    dot.setAttribute('fill', c.cls==='au' ? 'rgba(246,196,83,.8)' : 'rgba(120,190,205,.7)');
+    leadersSvg.appendChild(line); leadersSvg.appendChild(dot);
+    const sl=SLABS[c.slab];
+    calloutEls.push({ div, line, dot, midY:(sl.topY+sl.botY)/2 });
+  }
+}
+
+/* ---------- survey annotation cards (appear on detection) ---------- */
+const targetEls = [];
+if (OPT.labels){
+  const NS='http://www.w3.org/2000/svg';
+  ANOMALIES.forEach((a,i)=>{
+    const conf = 0.84 + a.s*0.12;
+    const div=document.createElement('div');
+    div.className='tcard'; div.style.opacity='0';
+    div.innerHTML=`<div class="tc-head">TGT-${'ABC'[i]}<span>Au anomaly</span></div>
+      <div class="tc-val"><b>${conf.toFixed(2)}</b><div class="meter"><i style="width:${Math.round(conf*100)}%"></i></div></div>
+      <div class="tc-sub">DEPTH ${Math.round(280+a.s*90)}M &nbsp;·&nbsp; GRADE ${(2.5+a.s*2.4).toFixed(1)} G/T</div>`;
+    document.getElementById('overlay').appendChild(div);
+    const line=document.createElementNS(NS,'line');
+    line.setAttribute('stroke','rgba(235,246,250,.5)'); line.setAttribute('stroke-width','1');
+    const dot=document.createElementNS(NS,'circle');
+    dot.setAttribute('r','2.5'); dot.setAttribute('fill','#fff');
+    leadersSvg.appendChild(line); leadersSvg.appendChild(dot);
+    targetEls.push({ div, line, dot, a, i,
+      hy: 0.98 + (i%3)*0.13,
+      sy: slabHeight(SLABS[0], a.x, a.z) + 0.02 });
+  });
+}
+
+/* ---------- HUD readouts ---------- */
+const vAz=document.getElementById('v-az'), vDip=document.getElementById('v-dip'),
+      vScan=document.getElementById('v-scan'), vConf=document.getElementById('v-conf');
+let hudClock = 0;
+
+/* ---------- render loop ---------- */
+let W=0, Hh=0, dpr=1, tNow=0, tPrev=0, hidden=false, radSmooth=0;
+function resize(){
+  dpr = Math.min(devicePixelRatio||1, 2);
+  W = canvas.clientWidth || innerWidth; Hh = canvas.clientHeight || innerHeight;
+  canvas.width = Math.round(W*dpr); canvas.height = Math.round(Hh*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+addEventListener('resize', resize); resize();
+document.addEventListener('visibilitychange', ()=>{ hidden = document.hidden; if(!hidden){ tPrev=performance.now()/1000; requestAnimationFrame(frame); }});
+
+gl.enable(gl.DEPTH_TEST);
+// slabs are closed solids; skip face culling so wall winding can't hide a face
+if (OPT.transparent) gl.clearColor(0,0,0,0); else gl.clearColor(0.024,0.039,0.059,1);
+
+function frame(now){
+  if(hidden) return;
+  tNow = now/1000;
+  const dt = Math.min(tNow-tPrev, .05); tPrev = tNow;
+
+  // inertia + auto-rotate
+  if(!dragging){
+    yaw += vyaw; pitch += vpitch;
+    vyaw *= .94; vpitch *= .90;
+    pitch = Math.min(1.25, Math.max(.05, pitch));
+    const idle = Math.min(1, Math.max(0, (tNow-lastInteract-2.5)/2));
+    yaw += AUTO_SPEED*dt*idle;
+  }
+
+  // re-measure every frame: embeds (e.g. Framer) can resize the frame without a resize event
+  if ((canvas.clientWidth||innerWidth) !== W || (canvas.clientHeight||innerHeight) !== Hh) resize();
+  const proj = M4.persp(FOV, W/Hh, .1, 30);
+  // fit: solve camera distance so the block's bounding corners stay inside the frame
+  let rad = radSmooth || 3.6;
+  for(let it=0; it<3; it++){
+    const ex=TARGET[0]+rad*Math.cos(pitch)*Math.sin(yaw),
+          ey=TARGET[1]+rad*Math.sin(pitch),
+          ez=TARGET[2]+rad*Math.cos(pitch)*Math.cos(yaw);
+    const vm=M4.mul(proj, M4.lookAt([ex,ey,ez], TARGET, [0,1,0]));
+    let m=0;
+    for(const X of [-1.07,1.07]) for(const Y of [-.85,1.0]) for(const Z of [-1.07,1.07]){
+      const p=M4.xform(vm,[X,Y,Z]);
+      m=Math.max(m, Math.abs(p[0]), Math.abs(p[1]));
+    }
+    rad *= m*1.08;
+  }
+  radSmooth = radSmooth ? radSmooth+(rad-radSmooth)*Math.min(1,dt*6) : rad;
+  const cx = TARGET[0]+radSmooth*Math.cos(pitch)*Math.sin(yaw);
+  const cy = TARGET[1]+radSmooth*Math.sin(pitch);
+  const cz = TARGET[2]+radSmooth*Math.cos(pitch)*Math.cos(yaw);
+  const view = M4.lookAt([cx,cy,cz], TARGET, [0,1,0]);
+  const mvp = M4.mul(proj, view);
+  // scan sweep: digitize L→R, hold, restore R→L, hold
+  const CYCLE = 22/OPT.speed;
+  const p = REDUCED ? .22 : (tNow%CYCLE)/CYCLE;
+  let prog, planeA;
+  if(p<.40){ prog=p/.40; planeA=Math.min(1,p*60); }
+  else if(p<.50){ prog=1; planeA=Math.max(0,1-(p-.40)*25); }
+  else if(p<.90){ prog=1-(p-.50)/.40; planeA=1; }
+  else { prog=0; planeA=Math.max(0,1-(p-.90)*25); }
+  const scanX = -1.2 + prog*2.45;
+
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+
+  // --- opaque strata slabs ---
+  gl.useProgram(terraPrg);
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniformMatrix4fv(terraU.uMVP,false,mvp);
+  gl.uniform3f(terraU.uCam,cx,cy,cz);
+  gl.uniform1f(terraU.uTime,tNow);
+  gl.uniform1f(terraU.uScanX,scanX);
+  gl.uniform3fv(terraU.uAnom, ANOM_FLAT);
+  for(let i=0;i<SLABS.length;i++){
+    const s=SLABS[i], m=slabMeshes[i];
+    gl.bindBuffer(gl.ARRAY_BUFFER,m.vb);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,m.ib);
+    const aPos=gl.getAttribLocation(terraPrg,'aPos'), aNrm=gl.getAttribLocation(terraPrg,'aNrm');
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(aNrm); gl.vertexAttribPointer(aNrm,3,gl.FLOAT,false,24,12);
+    gl.uniform3fv(terraU.uTopA,s.topA); gl.uniform3fv(terraU.uTopB,s.topB);
+    gl.uniform3fv(terraU.uWallA,s.wallA); gl.uniform3fv(terraU.uWallB,s.wallB);
+    gl.uniform1f(terraU.uTopY,s.topY); gl.uniform1f(terraU.uBotY,s.botY);
+    gl.uniform1f(terraU.uAmp,s.amp); gl.uniform1f(terraU.uGold,s.gold);
+    gl.uniform1f(terraU.uGrid,s.grid);
+    gl.uniform3fv(terraU.uTint,s.tint); gl.uniform1f(terraU.uHeat,s.heat);
+    gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_SHORT,0);
+  }
+
+  // --- additive fx: beams, rings, floor glow (x-ray, no depth test) ---
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.depthMask(false);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(fxPrg);
+  gl.uniformMatrix4fv(fxU.uMVP,false,mvp);
+  gl.uniform1f(fxU.uTime, REDUCED ? 0 : tNow*OPT.speed);
+  gl.uniform1f(fxU.uScanX,scanX);
+  gl.uniform1f(fxU.uPlaneA,planeA);
+  gl.bindBuffer(gl.ARRAY_BUFFER,fxMesh.vb);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,fxMesh.ib);
+  {
+    const aPos=gl.getAttribLocation(fxPrg,'aPos'), aData=gl.getAttribLocation(fxPrg,'aData'), aExtra=gl.getAttribLocation(fxPrg,'aExtra');
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,32,0);
+    gl.enableVertexAttribArray(aData); gl.vertexAttribPointer(aData,4,gl.FLOAT,false,32,12);
+    gl.enableVertexAttribArray(aExtra); gl.vertexAttribPointer(aExtra,1,gl.FLOAT,false,32,28);
+  }
+  gl.drawElements(gl.TRIANGLES,fxMesh.count,gl.UNSIGNED_SHORT,0);
+
+  // --- billboards: gold glows (x-ray) then dust (depth-tested) ---
+  gl.useProgram(bbPrg);
+  gl.uniformMatrix4fv(bbU.uMV,false,view);
+  gl.uniformMatrix4fv(bbU.uP,false,proj);
+  gl.uniform1f(bbU.uTime,tNow);
+  gl.uniform1f(bbU.uScanX,scanX);
+  gl.bindBuffer(gl.ARRAY_BUFFER,bbMesh.vb);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,bbMesh.ib);
+  {
+    const aC=gl.getAttribLocation(bbPrg,'aCenter'), aK=gl.getAttribLocation(bbPrg,'aCorner'), aD=gl.getAttribLocation(bbPrg,'aData');
+    gl.enableVertexAttribArray(aC); gl.vertexAttribPointer(aC,3,gl.FLOAT,false,32,0);
+    gl.enableVertexAttribArray(aK); gl.vertexAttribPointer(aK,2,gl.FLOAT,false,32,12);
+    gl.enableVertexAttribArray(aD); gl.vertexAttribPointer(aD,3,gl.FLOAT,false,32,20);
+  }
+  gl.drawElements(gl.TRIANGLES,bbMesh.dustStart,gl.UNSIGNED_SHORT,0);
+  gl.enable(gl.DEPTH_TEST);
+  gl.drawElements(gl.TRIANGLES,bbMesh.count-bbMesh.dustStart,gl.UNSIGNED_SHORT,bbMesh.dustStart*2);
+
+  // digitized point cloud on the surface slab
+  gl.useProgram(ptPrg);
+  gl.uniformMatrix4fv(ptU.uMVP,false,mvp);
+  gl.uniform1f(ptU.uDpr,dpr);
+  gl.uniform1f(ptU.uScanX,scanX);
+  gl.bindBuffer(gl.ARRAY_BUFFER,slabMeshes[0].vb);
+  {
+    const aPos=gl.getAttribLocation(ptPrg,'aPos'), aNrm=gl.getAttribLocation(ptPrg,'aNrm');
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(aNrm); gl.vertexAttribPointer(aNrm,3,gl.FLOAT,false,24,12);
+  }
+  gl.drawArrays(gl.POINTS,0,slabMeshes[0].topVerts);
+  gl.depthMask(true);
+
+  // --- DOM overlay: callouts + HUD ---
+  if (OPT.labels && calloutEls.length){
+    // anchor callouts to the camera-right silhouette of the block
+    const rx=Math.cos(yaw), rz=-Math.sin(yaw);
+    for(const c of calloutEls){
+      const p=M4.xform(mvp,[rx*.99, c.midY, rz*.99]);
+      const sx=(p[0]*.5+.5)*W, sy=(-p[1]*.5+.5)*Hh;
+      const lx=Math.min(sx+56, W-190);
+      c.div.style.left=(lx+10)+'px'; c.div.style.top=sy+'px';
+      c.dot.setAttribute('cx',sx); c.dot.setAttribute('cy',sy);
+      c.line.setAttribute('x1',sx+4); c.line.setAttribute('y1',sy);
+      c.line.setAttribute('x2',lx+6); c.line.setAttribute('y2',sy);
+    }
+    for(const t of targetEls){
+      const g = Math.max(0, Math.min(1, (scanX - t.a.x)/.12));
+      const pc = M4.xform(mvp,[t.a.x, t.hy, t.a.z]);
+      const pd = M4.xform(mvp,[t.a.x, t.sy, t.a.z]);
+      let cx1=(pc[0]*.5+.5)*W, cy1=(-pc[1]*.5+.5)*Hh;
+      const dx1=(pd[0]*.5+.5)*W, dy1=(-pd[1]*.5+.5)*Hh;
+      cx1=Math.max(16, Math.min(W-170, cx1));
+      cy1=Math.max(86 + t.i*62, Math.min(Hh-30, cy1)); // one clamp row per card so they never stack
+      t.div.style.left=cx1+'px'; t.div.style.top=cy1+'px';
+      t.div.style.opacity = g*.96;
+      t.line.setAttribute('x1',cx1); t.line.setAttribute('y1',cy1);
+      t.line.setAttribute('x2',dx1); t.line.setAttribute('y2',dy1);
+      t.line.setAttribute('opacity',g); t.dot.setAttribute('opacity',g);
+      t.dot.setAttribute('cx',dx1); t.dot.setAttribute('cy',dy1);
+    }
+  }
+  if (OPT.hud && tNow-hudClock > .12){
+    hudClock=tNow;
+    let az=(-yaw*180/Math.PI)%360; if(az<0)az+=360;
+    vAz.textContent=az.toFixed(1).padStart(5,'0')+'°';
+    vDip.textContent=(pitch*180/Math.PI).toFixed(1)+'°';
+    vScan.textContent=(prog*100).toFixed(1)+'%';
+    vConf.textContent=(0.60+0.38*prog+0.004*Math.sin(tNow*3.1)).toFixed(3);
+  }
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

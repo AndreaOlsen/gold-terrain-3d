@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subsurface Intelligence — 3D Layered Terrain</title>
+<style>
+  :root{
+    --bg0:#060a0f; --bg1:#0a1119;
+    --ink:rgba(190,214,224,.82);
+    --ink-dim:rgba(150,178,190,.45);
+    --cyan:#53d7e8; --gold:#f6c453;
+    --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  html,body{margin:0;height:100%}
+  body{
+    background:radial-gradient(120% 90% at 50% 38%, var(--bg1) 0%, var(--bg0) 62%, #04070b 100%);
+    overflow:hidden; font-family:var(--mono);
+    -webkit-user-select:none; user-select:none;
+  }
+  body.transparent{background:transparent}
+  #stage{position:fixed; inset:0; touch-action:none; cursor:grab}
+  #stage.dragging{cursor:grabbing}
+  #overlay{position:fixed; inset:0; pointer-events:none}
+  #leaders{position:absolute; inset:0; width:100%; height:100%}
+
+  .hud{position:absolute; font-size:10px; letter-spacing:.14em; line-height:1.7;
+       text-transform:uppercase; color:var(--ink)}
+  .hud .dim{color:var(--ink-dim)}
+  .hud .gold{color:var(--gold)}
+  .hud .cyan{color:var(--cyan)}
+  #hud-tl{top:18px; left:20px}
+  #hud-tl .title{font-size:11px; color:#e8f2f5}
+  #hud-bl{bottom:16px; left:20px; font-variant-numeric:tabular-nums}
+  #hud-br{bottom:16px; right:20px; text-align:right; transition:opacity 1.2s ease}
+
+  .callout{position:absolute; font-size:10px; letter-spacing:.13em; text-transform:uppercase;
+           color:var(--ink); white-space:nowrap; transform:translate(0,-50%);
+           text-shadow:0 1px 4px rgba(0,0,0,.8)}
+  .callout .idx{color:var(--ink-dim); margin-right:.6em}
+  .callout.au{color:var(--gold)}
+  .callout.au .idx{color:rgba(246,196,83,.5)}
+
+  @media (max-width:560px){
+    #hud-tl,#hud-bl{left:14px} #hud-br{right:14px}
+    .callout{font-size:9px}
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<div id="overlay">
+  <svg id="leaders" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div class="hud" id="hud-tl">
+    <div class="title">SUBSURFACE MODEL <span class="dim">//</span> BLOCK 07</div>
+    <div class="dim">AI GOLD TARGETING &nbsp;·&nbsp; LIVE INFERENCE</div>
+  </div>
+  <div class="hud" id="hud-bl">
+    <div><span class="dim">AZ</span> <span id="v-az">000.0°</span>&nbsp;&nbsp;<span class="dim">DIP</span> <span id="v-dip">28.0°</span></div>
+    <div><span class="dim">SCAN</span> <span class="cyan" id="v-scan">00.0%</span>&nbsp;&nbsp;<span class="dim">AU CONF</span> <span class="gold" id="v-conf">0.942</span></div>
+  </div>
+  <div class="hud" id="hud-br"><span class="dim">DRAG TO ROTATE</span></div>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ---------- options (usable as ?hud=0&labels=0&transparent=1&speed=1.5) ---------- */
+const Q = new URLSearchParams(location.search);
+const OPT = {
+  hud:        Q.get('hud')    !== '0',
+  labels:     Q.get('labels') !== '0',
+  transparent:Q.get('transparent') === '1',
+  speed:      Math.max(0, parseFloat(Q.get('speed') || '1')) || 1,
+};
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (OPT.transparent) document.body.classList.add('transparent');
+if (!OPT.hud) document.querySelectorAll('.hud').forEach(el => el.style.display = 'none');
+
+/* ---------- tiny math ---------- */
+const M4 = {
+  mul(a,b){ const o=new Float32Array(16);
+    for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}
+    return o; },
+  persp(fov,asp,n,f){ const t=1/Math.tan(fov/2), o=new Float32Array(16);
+    o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f); return o; },
+  lookAt(e,c,u){ let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];
+    let l=Math.hypot(zx,zy,zz); zx/=l;zy/=l;zz/=l;
+    let xx=u[1]*zz-u[2]*zy, xy=u[2]*zx-u[0]*zz, xz=u[0]*zy-u[1]*zx;
+    l=Math.hypot(xx,xy,xz); xx/=l;xy/=l;xz/=l;
+    const yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+    return new Float32Array([xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+      -(xx*e[0]+xy*e[1]+xz*e[2]), -(yx*e[0]+yy*e[1]+yz*e[2]), -(zx*e[0]+zy*e[1]+zz*e[2]), 1]);
+  },
+  xform(m,p){ const w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];
+    return [(m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12])/w,
+            (m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13])/w,
+            (m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14])/w, w]; }
+};
+
+/* ---------- CPU noise (terrain heightfields) ---------- */
+function h2(x,y,s){ const v=Math.sin(x*127.1+y*311.7+s*74.7)*43758.5453; return v-Math.floor(v); }
+function vnoise(x,y,s){
+  const ix=Math.floor(x), iy=Math.floor(y), fx=x-ix, fy=y-iy;
+  const u=fx*fx*(3-2*fx), v=fy*fy*(3-2*fy);
+  const a=h2(ix,iy,s), b=h2(ix+1,iy,s), c=h2(ix,iy+1,s), d=h2(ix+1,iy+1,s);
+  return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;
+}
+function fbm(x,y,s){ let r=0,a=.5,f=1;
+  for(let i=0;i<5;i++){ r+=a*vnoise(x*f,y*f,s+i*7.31); f*=2.02; a*=.5; } return r; }
+function ridge(x,y,s){ return 1-Math.abs(2*fbm(x,y,s)-1); }
+
+/* ---------- scene definition ---------- */
+// Exploded stack of four strata slabs; y in model units, block spans x,z ∈ [-1,1]
+const SLABS = [
+  { topY: .60, botY: .28, amp:.150, freq:1.35, seed: 3.1, ridged:.45, grid:1, gold:0,
+    topA:[.318,.243,.157], topB:[.545,.435,.290], wallA:[.290,.212,.137], wallB:[.427,.325,.204] },
+  { topY: .16, botY:-.02, amp:.045, freq:1.35, seed: 3.1, ridged:.25, grid:0, gold:.06,
+    topA:[.376,.267,.157], topB:[.478,.357,.216], wallA:[.310,.216,.129], wallB:[.463,.353,.220] },
+  { topY:-.14, botY:-.34, amp:.040, freq:1.60, seed: 9.7, ridged:.15, grid:0, gold:1,
+    topA:[.243,.204,.169], topB:[.357,.310,.251], wallA:[.216,.184,.153], wallB:[.337,.290,.235] },
+  { topY:-.46, botY:-.68, amp:.028, freq:1.90, seed:17.3, ridged:.10, grid:0, gold:.02,
+    topA:[.153,.169,.196], topB:[.243,.263,.298], wallA:[.129,.145,.173], wallB:[.208,.229,.263] },
+];
+const CALLOUTS = [
+  { slab:0, cls:'',   idx:'01', text:'SURFACE · REGOLITH' },
+  { slab:1, cls:'',   idx:'02', text:'SAPROLITE' },
+  { slab:2, cls:'au', idx:'03', text:'MINERALIZED ZONE · AU' },
+  { slab:3, cls:'',   idx:'04', text:'FRESH BEDROCK' },
+];
+// AI-detected gold anomalies (x, z, strength) — live in the mineralized slab
+const ANOMALIES = [
+  { x:-.38, z: .30, s:1.00 },
+  { x: .44, z:-.18, s: .80 },
+  { x: .05, z: .52, s: .60 },
+];
+const GOLD_Y = (SLABS[2].topY + SLABS[2].botY) / 2;
+const BEAM_TOP = .92, BEAM_BOT = -.80;
+
+function slabHeight(sl, x, z){
+  const b = fbm(x*sl.freq + sl.seed, z*sl.freq + sl.seed*1.7, sl.seed);
+  const r = ridge(x*sl.freq*1.7 + sl.seed, z*sl.freq*1.7, sl.seed+4.2);
+  const h = (1-sl.ridged)*b + sl.ridged*r;         // ~[0,1]
+  return sl.topY + (h-.5)*2*sl.amp;
+}
+
+/* ---------- GL setup ---------- */
+const canvas = document.getElementById('stage');
+const gl = canvas.getContext('webgl', {
+  antialias:true, alpha:OPT.transparent, premultipliedAlpha:false,
+  powerPreference:'high-performance'
+});
+if (!gl){ document.body.innerHTML = '<p style="color:#9ab;font:12px monospace;padding:2em">WebGL unavailable.</p>'; return; }
+gl.getExtension('OES_standard_derivatives');
+
+function compile(vs, fs){
+  const mk=(t,s)=>{ const o=gl.createShader(t); gl.shaderSource(o,s); gl.compileShader(o);
+    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
+  const p=gl.createProgram();
+  gl.attachShader(p,mk(gl.VERTEX_SHADER,vs)); gl.attachShader(p,mk(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const U = (p,n)=>gl.getUniformLocation(p,n);
+
+/* ---------- terrain program ---------- */
+const terraVS = `
+attribute vec3 aPos; attribute vec3 aNrm;
+uniform mat4 uMVP;
+varying vec3 vPos, vNrm;
+void main(){ vPos=aPos; vNrm=aNrm; gl_Position=uMVP*vec4(aPos,1.0); }`;
+
+const terraFS = `
+#extension GL_OES_standard_derivatives : enable
+precision highp float;
+varying vec3 vPos, vNrm;
+uniform vec3 uCam, uTopA, uTopB, uWallA, uWallB;
+uniform float uTopY, uBotY, uAmp, uGold, uGrid, uTime, uScanX;
+
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+float noise(vec2 p){
+  vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),
+             mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);
+}
+float fbm(vec2 p){ float r=0.0,a=0.5;
+  for(int i=0;i<4;i++){ r+=a*noise(p); p*=2.03; a*=0.5; } return r; }
+
+void main(){
+  vec3 N = normalize(vNrm);
+  vec3 V = normalize(uCam - vPos);
+  float topness = smoothstep(0.45, 0.8, N.y);
+
+  // top surface: colour by relief + granular detail
+  float hT = clamp((vPos.y-(uTopY-uAmp))/(2.0*uAmp+1e-4), 0.0, 1.0);
+  vec3 topCol = mix(uTopA, uTopB, hT);
+  topCol *= 0.82 + 0.36*fbm(vPos.xz*7.0);
+
+  // cut walls: warped strata banding
+  vec2 wp = vec2(vPos.x + vPos.z*0.72, vPos.y);
+  float warp = fbm(wp*2.6)*1.6;
+  float strata = fbm(vec2(wp.x*2.0, vPos.y*26.0 + warp));
+  float band = 0.5 + 0.5*sin(vPos.y*72.0 + warp*2.2 + wp.x*1.5);
+  vec3 wallCol = mix(uWallA, uWallB, strata*0.7 + band*0.3);
+  wallCol *= 0.76 + 0.30*fbm(wp*9.0);
+  float depth01 = clamp((uTopY - vPos.y)/(uTopY - uBotY + 1e-4), 0.0, 1.0);
+  wallCol *= 1.0 - depth01*0.22;
+
+  vec3 albedo = mix(wallCol, topCol, topness);
+
+  // gold veins + specks (mineralized slabs)
+  float vn = fbm(vec2(wp.x*5.5, vPos.y*16.0) + fbm(wp*7.0)*0.8);
+  float vein = smoothstep(0.035, 0.0, abs(vn-0.5));
+  float speck = step(0.986, hash(floor((vPos.xz+vPos.yy)*140.0)));
+  float goldA = uGold * (vein*0.85 + speck*0.7) * (1.0-topness*0.4);
+
+  // lighting: warm key, cool fill, cyan fresnel rim
+  vec3 L = normalize(vec3(0.55, 0.85, 0.38));
+  float dif = max(dot(N,L), 0.0);
+  vec3 col = albedo * (0.34 + dif*0.90*vec3(1.05,1.0,0.92));
+  col += albedo * max(dot(N, normalize(vec3(-0.6,0.1,-0.55))),0.0) * vec3(0.10,0.17,0.22);
+  float fr = pow(1.0-max(dot(N,V),0.0), 3.0);
+  col += fr * vec3(0.13,0.42,0.52) * (0.26 - 0.12*topness);
+
+  // holographic survey grid on the surface slab
+  #ifdef GL_OES_standard_derivatives
+    vec2 gp = vPos.xz*3.0;
+    vec2 gg = abs(fract(gp)-0.5);
+    vec2 fw = fwidth(gp)*1.2;
+    float line = 1.0 - smoothstep(0.0, 1.0, min(gg.x/fw.x, gg.y/fw.y));
+  #else
+    vec2 gg = abs(fract(vPos.xz*3.0)-0.5);
+    float line = smoothstep(0.03, 0.0, min(gg.x,gg.y));
+  #endif
+  col += line * topness * uGrid * vec3(0.18,0.62,0.72) * 0.30;
+
+  // AI scan sweep
+  float scan = exp(-pow((vPos.x-uScanX)*3.5, 2.0));
+  col += scan * vec3(0.20,0.65,0.80) * 0.15 * (0.08+0.92*topness);
+  float core = exp(-pow((vPos.x-uScanX)*26.0, 2.0));
+  col += core * topness * vec3(0.35,0.95,1.05) * 0.55;
+
+  // gold emissive (flares as the scan passes)
+  vec3 goldC = vec3(1.0, 0.76, 0.30);
+  col += goldC * goldA * (0.85 + 0.35*sin(uTime*2.2 + vPos.y*14.0));
+  col += goldC * goldA * scan * 1.6;
+
+  col = pow(col, vec3(0.92));
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const terraPrg = compile(terraVS, terraFS);
+const terraU = {};
+['uMVP','uCam','uTopA','uTopB','uWallA','uWallB','uTopY','uBotY','uAmp','uGold','uGrid','uTime','uScanX']
+  .forEach(n => terraU[n] = U(terraPrg,n));
+
+/* ---------- slab geometry ---------- */
+const GRID = 96;
+function buildSlab(sl){
+  const N = GRID, V = [], I = [];
+  const H = new Float32Array((N+1)*(N+1));
+  for(let iz=0; iz<=N; iz++) for(let ix=0; ix<=N; ix++)
+    H[iz*(N+1)+ix] = slabHeight(sl, -1+2*ix/N, -1+2*iz/N);
+  const at=(ix,iz)=>H[Math.min(Math.max(iz,0),N)*(N+1)+Math.min(Math.max(ix,0),N)];
+  const step = 2/N;
+  // top heightfield
+  for(let iz=0; iz<=N; iz++) for(let ix=0; ix<=N; ix++){
+    const x=-1+ix*step, z=-1+iz*step, y=at(ix,iz);
+    const dx=(at(ix+1,iz)-at(ix-1,iz))/(2*step), dz=(at(ix,iz+1)-at(ix,iz-1))/(2*step);
+    const il=1/Math.hypot(dx,1,dz);
+    V.push(x,y,z, -dx*il, il, -dz*il);
+  }
+  for(let iz=0; iz<N; iz++) for(let ix=0; ix<N; ix++){
+    const a=iz*(N+1)+ix, b=a+1, c=a+N+1, d=c+1;
+    I.push(a,c,b, b,c,d);
+  }
+  // four cut walls
+  const sides=[ {n:[0,0,-1], p:t=>[-1+2*t/N,-1]}, {n:[1,0,0], p:t=>[1,-1+2*t/N]},
+                {n:[0,0,1],  p:t=>[1-2*t/N,1]},   {n:[0,0,-0], p:t=>[-1,1-2*t/N]} ];
+  sides[3].n=[-1,0,0];
+  for(const s of sides){
+    const base=V.length/6;
+    for(let t=0;t<=N;t++){
+      const [x,z]=s.p(t);
+      const ix=Math.round((x+1)/2*N), iz=Math.round((z+1)/2*N);
+      const y=at(ix,iz);
+      V.push(x,y,z, s.n[0],s.n[1],s.n[2]);
+      V.push(x,sl.botY,z, s.n[0],s.n[1],s.n[2]);
+    }
+    for(let t=0;t<N;t++){
+      const a=base+t*2;
+      I.push(a,a+1,a+2, a+2,a+1,a+3);
+    }
+  }
+  // bottom cap
+  const b0=V.length/6;
+  V.push(-1,sl.botY,-1, 0,-1,0,  1,sl.botY,-1, 0,-1,0,
+         -1,sl.botY, 1, 0,-1,0,  1,sl.botY, 1, 0,-1,0);
+  I.push(b0,b0+1,b0+2, b0+2,b0+1,b0+3);
+
+  const vb=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(V),gl.STATIC_DRAW);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I),gl.STATIC_DRAW);
+  return { vb, ib, count:I.length };
+}
+const slabMeshes = SLABS.map(buildSlab);
+
+/* ---------- fx program (world-space additive quads: beams, rings, floor glow) ---------- */
+const fxVS = `
+attribute vec3 aPos; attribute vec4 aData; // u, v, type, phase
+uniform mat4 uMVP;
+varying vec4 vData;
+void main(){ vData=aData; gl_Position=uMVP*vec4(aPos,1.0); }`;
+
+const fxFS = `
+precision highp float;
+varying vec4 vData;
+uniform float uTime;
+void main(){
+  float u=vData.x, v=vData.y, type=vData.z, ph=vData.w;
+  vec3 col=vec3(0.0);
+  if(type<0.5){                       // scan beam: soft column + travelling pulse
+    float core = pow(max(0.0,1.0-abs(u*2.0-1.0)), 2.6);
+    float dash = 0.55 + 0.45*sin((v*26.0 - uTime*2.6 + ph)*3.14159);
+    float fade = smoothstep(0.0,0.15,v)*smoothstep(1.0,0.75,v);
+    col = vec3(0.22,0.75,0.90) * core * dash * fade * 0.55;
+    float node = exp(-pow((v-ph)*9.0,2.0));   // gold node depth stored in phase
+    col += vec3(1.0,0.78,0.34) * core * node * 0.9;
+  } else if(type<1.5){                // expanding surface ring
+    vec2 q=vec2(u,v)*2.0-1.0; float r=length(q);
+    float rr = fract(uTime*0.42 + ph);
+    float ring = smoothstep(0.10,0.0,abs(r-rr*0.92)) * (1.0-rr) * step(r,1.0);
+    col = vec3(0.30,0.85,0.95)*ring*0.8 + vec3(1.0,0.8,0.4)*ring*0.25;
+  } else {                            // projector glow under the stack
+    vec2 q=vec2(u,v)*2.0-1.0; float r=length(q);
+    col = vec3(0.10,0.34,0.44) * exp(-r*3.2) * 0.55;
+  }
+  gl_FragColor = vec4(col, 1.0);
+}`;
+const fxPrg = compile(fxVS, fxFS);
+const fxU = { uMVP:U(fxPrg,'uMVP'), uTime:U(fxPrg,'uTime') };
+
+function buildFx(){
+  const V=[], I=[]; let n=0;
+  const quad=(p1,p2,p3,p4,type,ph)=>{ // corners with uv 00,10,11,01
+    V.push(...p1,0,0,type,ph, ...p2,1,0,type,ph, ...p3,1,1,type,ph, ...p4,0,1,type,ph);
+    I.push(n,n+1,n+2, n,n+2,n+3); n+=4;
+  };
+  const W=.05;
+  for(const a of ANOMALIES){
+    const nodeV=(BEAM_TOP-GOLD_Y)/(BEAM_TOP-BEAM_BOT); // v where beam crosses the gold layer
+    quad([a.x-W,BEAM_TOP,a.z],[a.x+W,BEAM_TOP,a.z],[a.x+W,BEAM_BOT,a.z],[a.x-W,BEAM_BOT,a.z],0,nodeV);
+    quad([a.x,BEAM_TOP,a.z-W],[a.x,BEAM_TOP,a.z+W],[a.x,BEAM_BOT,a.z+W],[a.x,BEAM_BOT,a.z-W],0,nodeV);
+    const y=slabHeight(SLABS[0],a.x,a.z)+.012, R=.26*a.s+.1;
+    quad([a.x-R,y,a.z-R],[a.x+R,y,a.z-R],[a.x+R,y,a.z+R],[a.x-R,y,a.z+R],1,a.x*3.7+a.z*2.1);
+  }
+  quad([-1.9,BEAM_BOT-.05,-1.9],[1.9,BEAM_BOT-.05,-1.9],[1.9,BEAM_BOT-.05,1.9],[-1.9,BEAM_BOT-.05,1.9],2,0);
+  const vb=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(V),gl.STATIC_DRAW);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I),gl.STATIC_DRAW);
+  return { vb, ib, count:I.length };
+}
+const fxMesh = buildFx();
+
+/* ---------- billboard program (gold anomaly glows + dust motes) ---------- */
+const bbVS = `
+attribute vec3 aCenter; attribute vec2 aCorner; attribute vec3 aData; // size, phase, type
+uniform mat4 uMV, uP; uniform float uTime;
+varying vec3 vData; varying vec2 vUV;
+void main(){
+  vData=aData; vUV=aCorner;
+  vec3 c=aCenter;
+  if(aData.z>0.5){ // dust drifts
+    c.y += sin(uTime*0.25 + aData.y*6.28)*0.10;
+    c.x += sin(uTime*0.18 + aData.y*9.42)*0.07;
+  }
+  vec4 vp = uMV*vec4(c,1.0);
+  float s = aData.x * (aData.z>0.5 ? 1.0 : (1.0+0.12*sin(uTime*2.0+aData.y*6.28)));
+  vp.xy += aCorner*s;
+  gl_Position = uP*vp;
+}`;
+const bbFS = `
+precision highp float;
+varying vec3 vData; varying vec2 vUV;
+uniform float uTime;
+void main(){
+  float r=length(vUV);
+  vec3 col;
+  if(vData.z>0.5){
+    col = vec3(0.45,0.65,0.70)*exp(-r*4.5)*0.28;
+  } else {
+    float pulse = 0.8+0.25*sin(uTime*2.0+vData.y*6.28);
+    col = (vec3(1.0,0.78,0.32)*exp(-r*3.4)*1.1 + vec3(1.0,0.95,0.75)*exp(-r*9.0)*0.9)*pulse;
+  }
+  gl_FragColor = vec4(col,1.0);
+}`;
+const bbPrg = compile(bbVS, bbFS);
+const bbU = { uMV:U(bbPrg,'uMV'), uP:U(bbPrg,'uP'), uTime:U(bbPrg,'uTime') };
+
+function buildBillboards(){
+  const V=[], I=[]; let n=0;
+  const corners=[[-1,-1],[1,-1],[1,1],[-1,1]];
+  const add=(cx,cy,cz,size,phase,type)=>{
+    for(const c of corners) V.push(cx,cy,cz, c[0],c[1], size,phase,type);
+    I.push(n,n+1,n+2, n,n+2,n+3); n+=4;
+  };
+  for(const a of ANOMALIES) add(a.x, GOLD_Y, a.z, .16*a.s+.07, h2(a.x,a.z,1), 0);
+  for(let i=0;i<130;i++){
+    const ang=h2(i,3,7)*6.283, rad=1.35+h2(i,5,2)*1.3;
+    add(Math.cos(ang)*rad, -.7+h2(i,9,4)*1.9, Math.sin(ang)*rad, .008+h2(i,2,8)*.02, h2(i,4,6), 1);
+  }
+  const vb=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(V),gl.STATIC_DRAW);
+  const ib=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(I),gl.STATIC_DRAW);
+  return { vb, ib, count:I.length, dustStart:ANOMALIES.length*6 };
+}
+const bbMesh = buildBillboards();
+
+/* ---------- camera & interaction ---------- */
+let yaw = -.65, pitch = .48, vyaw = 0, vpitch = 0;
+let dragging = false, lastX = 0, lastY = 0, lastInteract = -10;
+const RADIUS = 3.55, FOV = 33*Math.PI/180, TARGET = [0,-.04,0];
+const AUTO_SPEED = REDUCED ? 0 : .12*OPT.speed;
+
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('dragging');
+  hintSeen();
+});
+canvas.addEventListener('pointermove', e => {
+  if(!dragging) return;
+  const dx = e.clientX-lastX, dy = e.clientY-lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yaw += dx*.006; pitch += dy*.005;
+  pitch = Math.min(1.25, Math.max(.05, pitch));
+  vyaw = dx*.006; vpitch = dy*.005;
+  lastInteract = tNow;
+});
+const endDrag = () => { dragging = false; canvas.classList.remove('dragging'); };
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+let hintDone = false;
+function hintSeen(){
+  if(hintDone) return; hintDone = true;
+  const el = document.getElementById('hud-br');
+  if(el) el.style.opacity = '0';
+}
+
+/* ---------- callout DOM ---------- */
+const leadersSvg = document.getElementById('leaders');
+const calloutEls = [];
+if (OPT.labels){
+  const NS='http://www.w3.org/2000/svg';
+  for(const c of CALLOUTS){
+    const div=document.createElement('div');
+    div.className='callout '+c.cls;
+    div.innerHTML=`<span class="idx">${c.idx}</span>${c.text}`;
+    document.getElementById('overlay').appendChild(div);
+    const line=document.createElementNS(NS,'line');
+    line.setAttribute('stroke', c.cls==='au' ? 'rgba(246,196,83,.4)' : 'rgba(120,180,195,.35)');
+    line.setAttribute('stroke-width','1');
+    const dot=document.createElementNS(NS,'circle');
+    dot.setAttribute('r','2');
+    dot.setAttribute('fill', c.cls==='au' ? 'rgba(246,196,83,.8)' : 'rgba(120,190,205,.7)');
+    leadersSvg.appendChild(line); leadersSvg.appendChild(dot);
+    const sl=SLABS[c.slab];
+    calloutEls.push({ div, line, dot, midY:(sl.topY+sl.botY)/2 });
+  }
+}
+
+/* ---------- HUD readouts ---------- */
+const vAz=document.getElementById('v-az'), vDip=document.getElementById('v-dip'),
+      vScan=document.getElementById('v-scan'), vConf=document.getElementById('v-conf');
+let hudClock = 0;
+
+/* ---------- render loop ---------- */
+let W=0, Hh=0, dpr=1, tNow=0, tPrev=0, hidden=false;
+function resize(){
+  dpr = Math.min(devicePixelRatio||1, 2);
+  W = innerWidth; Hh = innerHeight;
+  canvas.style.width = W+'px'; canvas.style.height = Hh+'px';
+  canvas.width = W*dpr; canvas.height = Hh*dpr;
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+addEventListener('resize', resize); resize();
+document.addEventListener('visibilitychange', ()=>{ hidden = document.hidden; if(!hidden){ tPrev=performance.now()/1000; requestAnimationFrame(frame); }});
+
+gl.enable(gl.DEPTH_TEST);
+// slabs are closed solids; skip face culling so wall winding can't hide a face
+if (OPT.transparent) gl.clearColor(0,0,0,0); else gl.clearColor(0.024,0.039,0.059,1);
+
+function frame(now){
+  if(hidden) return;
+  tNow = now/1000;
+  const dt = Math.min(tNow-tPrev, .05); tPrev = tNow;
+
+  // inertia + auto-rotate
+  if(!dragging){
+    yaw += vyaw; pitch += vpitch;
+    vyaw *= .94; vpitch *= .90;
+    pitch = Math.min(1.25, Math.max(.05, pitch));
+    const idle = Math.min(1, Math.max(0, (tNow-lastInteract-2.5)/2));
+    yaw += AUTO_SPEED*dt*idle;
+  }
+
+  const asp = W/Hh;
+  const rad = RADIUS * (asp < 1.15 ? Math.min(1.9, 1.15/asp) : 1); // fit block on portrait screens
+  const cx = TARGET[0]+rad*Math.cos(pitch)*Math.sin(yaw);
+  const cy = TARGET[1]+rad*Math.sin(pitch);
+  const cz = TARGET[2]+rad*Math.cos(pitch)*Math.cos(yaw);
+  const view = M4.lookAt([cx,cy,cz], TARGET, [0,1,0]);
+  const proj = M4.persp(FOV, W/Hh, .1, 30);
+  const mvp = M4.mul(proj, view);
+  const scanX = REDUCED ? 0 : Math.sin(tNow*.30*OPT.speed)*1.15;
+
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+
+  // --- opaque strata slabs ---
+  gl.useProgram(terraPrg);
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniformMatrix4fv(terraU.uMVP,false,mvp);
+  gl.uniform3f(terraU.uCam,cx,cy,cz);
+  gl.uniform1f(terraU.uTime,tNow);
+  gl.uniform1f(terraU.uScanX,scanX);
+  for(let i=0;i<SLABS.length;i++){
+    const s=SLABS[i], m=slabMeshes[i];
+    gl.bindBuffer(gl.ARRAY_BUFFER,m.vb);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,m.ib);
+    const aPos=gl.getAttribLocation(terraPrg,'aPos'), aNrm=gl.getAttribLocation(terraPrg,'aNrm');
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(aNrm); gl.vertexAttribPointer(aNrm,3,gl.FLOAT,false,24,12);
+    gl.uniform3fv(terraU.uTopA,s.topA); gl.uniform3fv(terraU.uTopB,s.topB);
+    gl.uniform3fv(terraU.uWallA,s.wallA); gl.uniform3fv(terraU.uWallB,s.wallB);
+    gl.uniform1f(terraU.uTopY,s.topY); gl.uniform1f(terraU.uBotY,s.botY);
+    gl.uniform1f(terraU.uAmp,s.amp); gl.uniform1f(terraU.uGold,s.gold);
+    gl.uniform1f(terraU.uGrid,s.grid);
+    gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_SHORT,0);
+  }
+
+  // --- additive fx: beams, rings, floor glow (x-ray, no depth test) ---
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.depthMask(false);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(fxPrg);
+  gl.uniformMatrix4fv(fxU.uMVP,false,mvp);
+  gl.uniform1f(fxU.uTime, REDUCED ? 0 : tNow*OPT.speed);
+  gl.bindBuffer(gl.ARRAY_BUFFER,fxMesh.vb);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,fxMesh.ib);
+  {
+    const aPos=gl.getAttribLocation(fxPrg,'aPos'), aData=gl.getAttribLocation(fxPrg,'aData');
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,28,0);
+    gl.enableVertexAttribArray(aData); gl.vertexAttribPointer(aData,4,gl.FLOAT,false,28,12);
+  }
+  gl.drawElements(gl.TRIANGLES,fxMesh.count,gl.UNSIGNED_SHORT,0);
+
+  // --- billboards: gold glows (x-ray) then dust (depth-tested) ---
+  gl.useProgram(bbPrg);
+  gl.uniformMatrix4fv(bbU.uMV,false,view);
+  gl.uniformMatrix4fv(bbU.uP,false,proj);
+  gl.uniform1f(bbU.uTime,tNow);
+  gl.bindBuffer(gl.ARRAY_BUFFER,bbMesh.vb);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,bbMesh.ib);
+  {
+    const aC=gl.getAttribLocation(bbPrg,'aCenter'), aK=gl.getAttribLocation(bbPrg,'aCorner'), aD=gl.getAttribLocation(bbPrg,'aData');
+    gl.enableVertexAttribArray(aC); gl.vertexAttribPointer(aC,3,gl.FLOAT,false,32,0);
+    gl.enableVertexAttribArray(aK); gl.vertexAttribPointer(aK,2,gl.FLOAT,false,32,12);
+    gl.enableVertexAttribArray(aD); gl.vertexAttribPointer(aD,3,gl.FLOAT,false,32,20);
+  }
+  gl.drawElements(gl.TRIANGLES,bbMesh.dustStart,gl.UNSIGNED_SHORT,0);
+  gl.enable(gl.DEPTH_TEST);
+  gl.drawElements(gl.TRIANGLES,bbMesh.count-bbMesh.dustStart,gl.UNSIGNED_SHORT,bbMesh.dustStart*2);
+  gl.depthMask(true);
+
+  // --- DOM overlay: callouts + HUD ---
+  if (OPT.labels && calloutEls.length){
+    // anchor callouts to the camera-right silhouette of the block
+    const rx=Math.cos(yaw), rz=-Math.sin(yaw);
+    for(const c of calloutEls){
+      const p=M4.xform(mvp,[rx*.99, c.midY, rz*.99]);
+      const sx=(p[0]*.5+.5)*W, sy=(-p[1]*.5+.5)*Hh;
+      const lx=Math.min(sx+56, W-190);
+      c.div.style.left=(lx+10)+'px'; c.div.style.top=sy+'px';
+      c.dot.setAttribute('cx',sx); c.dot.setAttribute('cy',sy);
+      c.line.setAttribute('x1',sx+4); c.line.setAttribute('y1',sy);
+      c.line.setAttribute('x2',lx+6); c.line.setAttribute('y2',sy);
+    }
+  }
+  if (OPT.hud && tNow-hudClock > .12){
+    hudClock=tNow;
+    let az=(-yaw*180/Math.PI)%360; if(az<0)az+=360;
+    vAz.textContent=az.toFixed(1).padStart(5,'0')+'°';
+    vDip.textContent=(pitch*180/Math.PI).toFixed(1)+'°';
+    vScan.textContent=((scanX/1.15*.5+.5)*100).toFixed(1)+'%';
+    vConf.textContent=(0.938+0.006*Math.sin(tNow*.7)).toFixed(3);
+  }
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
